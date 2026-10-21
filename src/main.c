@@ -451,6 +451,9 @@ int main(void)
     configure_nameservers(pool, &ua_cfg);
     pjsua_logging_config_default(&log_cfg);
     pjsua_media_config_default(&media_cfg);
+    /* The USB speaker runs at 48 kHz. Use its native rate rather than
+     * resampling a 16 kHz stream through ALSA's Speex converter. */
+    media_cfg.snd_clock_rate = 48000;
 
     {
         const char *log_level_str = getenv(PJSOCKY_LOG_LEVEL_ENV);

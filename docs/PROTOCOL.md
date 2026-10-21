@@ -1,6 +1,6 @@
 # pjsocky control protocol
 
-Version: **1.1.0** (tagged — this document is now append-only within the
+Version: **1.2.0** (tagged — this document is now append-only within the
 1.x line: fields may be added, never removed or repurposed. Breaking
 changes bump to 2.x and must be negotiable, see
 [Versioning](#versioning)).
@@ -117,7 +117,7 @@ On connect, the daemon proactively sends a `hello` event before anything
 else, with no request required:
 
 ```json
-{"event": "hello", "data": {"protocol_version": "1.1.0", "daemon_version": "0.2.0.1786652435", "pjsip_version": "2.15.1"}}
+{"event": "hello", "data": {"protocol_version": "1.2.0", "daemon_version": "0.2.0.1786652435", "pjsip_version": "2.15.1"}}
 ```
 
 - `protocol_version` follows semver against *this document*. Same major
@@ -247,7 +247,7 @@ Params: none.
 Result:
 ```json
 {
-  "protocol_version": "1.1.0",
+  "protocol_version": "1.2.0",
   "daemon_version": "0.2.0.1786652435",
   "pjsip_version": "2.15.1"
 }
@@ -490,7 +490,7 @@ or the network owns the rest.
 
 ### `hello`
 ```json
-{"event": "hello", "data": {"protocol_version": "1.1.0", "daemon_version": "0.2.0.1786652435", "pjsip_version": "2.15.1"}}
+{"event": "hello", "data": {"protocol_version": "1.2.0", "daemon_version": "0.2.0.1786652435", "pjsip_version": "2.15.1"}}
 ```
 Sent once, immediately on connect, before any response. See
 [Versioning](#versioning). The same data is available at any time as the
@@ -530,10 +530,13 @@ tracks the real state explicitly instead of deriving it from that flag.)
 {"event": "incoming_call", "data": {"call_id": 0, "acc_id": 0, "from": "sip:200@example.com", "has_video": false}}
 ```
 Fired from `on_incoming_call`. The daemon does **not** auto-answer. It
-auto-*rejects* only if a ring timeout has been configured via
+rejects a second incoming call with `486 Busy Here` while another call is
+active; no `incoming_call` event is sent for the rejected call. For the
+first call, it auto-rejects only if a ring timeout has been configured via
 `config.set_ring_timeout` (disabled, i.e. unbounded ring, by default) —
-otherwise the client must call `call.answer` or `call.hangup`, and the
-call rings until the client acts or the remote cancels.
+otherwise the client must call `call.answer` or `call.hangup`, and the call
+rings until the client acts or the remote cancels. The rejected second
+call may still produce `call_state` events with its own `call_id`.
 
 ### `call_state`
 ```json
@@ -559,6 +562,22 @@ an audio call. The client sees this as another `call_media_state` with
 call is never dropped for a video fault, and video is not retried on the
 same call. The daemon logs one warning when this happens, not one per
 failed frame.
+
+### `audio_level`
+
+```json
+{"event": "audio_level", "data": {"call_id": 0, "microphone": 38, "speaker": 62}}
+```
+
+Fired every 100 ms while a confirmed call has an active audio stream.
+`microphone` is the signal entering the conference bridge from the capture
+device; `speaker` is the signal leaving the bridge for playback. Both are
+integer percentages (`0..100`) converted from pjsua-lib's conference-port
+levels (`0..255`).
+
+The event stops when audio is no longer active or the call disconnects. It is
+intended for UI activity meters, not measurement or gain control; clients must
+not interpret the values as decibels.
 
 ### `incoming_message`
 ```json
@@ -605,7 +624,7 @@ bump, not a v1 concern.
 
 ```
 -> (connect)
-<- {"event":"hello","data":{"protocol_version":"1.1.0","daemon_version":"0.2.0.1786652435","pjsip_version":"2.15.1"}}
+<- {"event":"hello","data":{"protocol_version":"1.2.0","daemon_version":"0.2.0.1786652435","pjsip_version":"2.15.1"}}
 -> {"id":"1","cmd":"device.list_audio"}
 <- {"id":"1","ok":true,"result":{"devices":[{"id":0,"name":"default","input_channels":1,"output_channels":2}]}}
 -> {"id":"2","cmd":"account.configure","params":{"sip_uri":"sip:1000@example.com","registrar_uri":"sip:example.com","username":"1000","password":"secret"}}

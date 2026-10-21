@@ -79,6 +79,18 @@ static pj_bool_t g_media_report_scheduled = PJ_FALSE;
 
 static void cancel_media_report(void);
 
+/*
+ * Live audio levels for call UIs. This timer exists only while a confirmed
+ * call has active audio. pjsua keeps the last conference-port signal levels,
+ * so sampling them is cheap and does not touch the audio stream itself.
+ */
+#define PJSOCKY_AUDIO_LEVEL_MSEC        100
+
+static pj_timer_entry g_audio_level_report;
+static pj_bool_t g_audio_level_report_scheduled = PJ_FALSE;
+
+static void cancel_audio_level_report(void);
+
 /* pjsua's own names for pjsua_call_media_status, for the log. A stream that is
    present but not ACTIVE is the interesting case - "no video" and "video the
    far end put on hold" and "video whose transport failed" all look identical
@@ -431,12 +443,16 @@ void pjsocky_call_on_call_state(pjsua_call_id call_id, pjsip_event *e)
     /* Terminal state for this call_id - see docs/PROTOCOL.md
      * "call_state": it may be reused by a later call after this. */
     if (info.state == PJSIP_INV_STATE_DISCONNECTED) {
-        if (call_id == g_call_id)
+        /* An unrelated call must not stop the active call's media timers.
+         * Its state is still reported with its own call_id. */
+        if (call_id == g_call_id) {
             g_call_id = PJSUA_INVALID_ID;
-        if (call_id == g_video_failed_call_id)
-            g_video_failed_call_id = PJSUA_INVALID_ID;
-        cancel_video_watchdog();
-        cancel_media_report();
+            if (call_id == g_video_failed_call_id)
+                g_video_failed_call_id = PJSUA_INVALID_ID;
+            cancel_video_watchdog();
+            cancel_media_report();
+            cancel_audio_level_report();
+        }
     }
 
     pjsocky_events_push(pjsocky_events_instance(), "call_state",
@@ -681,6 +697,104 @@ static void arm_media_report(pjsua_call_id call_id)
         g_media_report_scheduled = PJ_TRUE;
 }
 
+struct audio_level_event_ctx
+{
+    pjsua_call_id call_id;
+    unsigned microphone_level;
+    unsigned speaker_level;
+};
+
+static void build_audio_level_data(pj_pool_t *pool, pj_json_elem *data,
+                                   void *user_data)
+{
+    const struct audio_level_event_ctx *ctx =
+        (const struct audio_level_event_ctx*)user_data;
+
+    pjsocky_json_add_number(pool, data, "call_id", (float)ctx->call_id);
+    pjsocky_json_add_number(pool, data, "microphone",
+                            (float)ctx->microphone_level);
+    pjsocky_json_add_number(pool, data, "speaker",
+                            (float)ctx->speaker_level);
+}
+
+/* pjsua reports conference levels on 0..255; the protocol exposes 0..100. */
+static unsigned audio_level_percent(unsigned level)
+{
+    if (level > 255)
+        level = 255;
+    return (level * 100u + 127u) / 255u;
+}
+
+static void cancel_audio_level_report(void)
+{
+    if (!g_audio_level_report_scheduled)
+        return;
+    pjsua_cancel_timer(&g_audio_level_report);
+    g_audio_level_report_scheduled = PJ_FALSE;
+}
+
+static void audio_level_report_cb(pj_timer_heap_t *th, pj_timer_entry *entry)
+{
+    const pjsua_call_id call_id =
+        (pjsua_call_id)(pj_ssize_t)entry->user_data;
+    pjsua_call_info info;
+    pj_time_val delay = { PJSOCKY_AUDIO_LEVEL_MSEC / 1000,
+                          PJSOCKY_AUDIO_LEVEL_MSEC % 1000 };
+    unsigned speaker_level = 0;
+    unsigned microphone_level = 0;
+    struct audio_level_event_ctx event_ctx;
+
+    PJ_UNUSED_ARG(th);
+    g_audio_level_report_scheduled = PJ_FALSE;
+
+    if (pjsua_call_get_info(call_id, &info) != PJ_SUCCESS ||
+        info.state != PJSIP_INV_STATE_CONFIRMED)
+    {
+        return;
+    }
+
+    /* Slot 0 is the sound device. tx is bridge -> speaker; rx is
+     * microphone -> bridge (pjsua_conf_get_signal_level contract). */
+    if (pjsua_conf_get_signal_level(0, &speaker_level,
+                                    &microphone_level) == PJ_SUCCESS)
+    {
+        event_ctx.call_id = call_id;
+        event_ctx.microphone_level = audio_level_percent(microphone_level);
+        event_ctx.speaker_level = audio_level_percent(speaker_level);
+        pjsocky_events_push(pjsocky_events_instance(), "audio_level",
+                            &build_audio_level_data, &event_ctx);
+    }
+
+    if (pjsua_schedule_timer(&g_audio_level_report, &delay) == PJ_SUCCESS)
+        g_audio_level_report_scheduled = PJ_TRUE;
+}
+
+static void arm_audio_level_report(pjsua_call_id call_id,
+                                   const pjsua_call_info *info)
+{
+    unsigned i;
+    pj_time_val delay = { PJSOCKY_AUDIO_LEVEL_MSEC / 1000,
+                          PJSOCKY_AUDIO_LEVEL_MSEC % 1000 };
+
+    cancel_audio_level_report();
+
+    for (i = 0; i < info->media_cnt; ++i) {
+        if (info->media[i].type == PJMEDIA_TYPE_AUDIO &&
+            info->media[i].status == PJSUA_CALL_MEDIA_ACTIVE)
+        {
+            pj_timer_entry_init(&g_audio_level_report, 0,
+                                (void*)(pj_ssize_t)call_id,
+                                &audio_level_report_cb);
+            if (pjsua_schedule_timer(&g_audio_level_report, &delay) ==
+                PJ_SUCCESS)
+            {
+                g_audio_level_report_scheduled = PJ_TRUE;
+            }
+            return;
+        }
+    }
+}
+
 /* Arms the watchdog above for a call that has a sending video stream, and
  * disarms it for one that no longer does. Called from on_call_media_state,
  * which is also where a removed video stream shows up. */
@@ -797,6 +911,7 @@ void pjsocky_call_on_call_media_state(pjsua_call_id call_id)
     connect_call_audio_to_sound_dev(&info);
     arm_video_watchdog(call_id, &info);
     arm_media_report(call_id);
+    arm_audio_level_report(call_id, &info);
     log_negotiated_media(call_id, &info);
 
     pjsocky_events_push(pjsocky_events_instance(), "call_media_state",
@@ -908,17 +1023,19 @@ void pjsocky_call_on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
     PJ_UNUSED_ARG(acc_id);
     PJ_UNUSED_ARG(rdata);
 
-    /*
-     * v1 tracks one call at a time (CONTEXT.md), same as
-     * pjsocky_call_dial() does for outgoing calls. A second incoming
-     * call while one is already active is NOT rejected here - pjsua
-     * itself allows up to PJSUA_MAX_CALLS concurrently, and this
-     * callback still fires and still pushes an incoming_call event for
-     * it. It's answerable/hangup-able by its own call_id regardless,
-     * but it will clobber what g_call_id (and therefore
-     * status.get/call.hangup_all) considers "the" current call. Not
-     * defended against yet - see CONTEXT.md's robustness-pass TODO.
-     */
+    /* The protocol tracks one call. Refuse a second INVITE before it can
+     * replace the active call ID or produce a misleading incoming_call event. */
+    if (g_call_id != PJSUA_INVALID_ID &&
+        pjsua_call_is_active(g_call_id))
+    {
+        PJ_LOG(3, (THIS_FILE, "rejecting call %d while call %d is active",
+                   call_id, g_call_id));
+        status = pjsua_call_hangup(call_id, 486, NULL, NULL);
+        if (status != PJ_SUCCESS)
+            PJ_PERROR(1, (THIS_FILE, status, "failed to reject second call"));
+        return;
+    }
+
     g_call_id = call_id;
 
     status = pjsua_call_get_info(call_id, &info);
